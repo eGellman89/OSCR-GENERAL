@@ -8,7 +8,7 @@ from OSCRUI import OSCRUI
 
 class Launcher():
 
-    __version__ = '11.1.2'
+    __version__ = '11.1.2+general.1'
 
     @staticmethod
     def base_path() -> str:
@@ -25,7 +25,7 @@ class Launcher():
 
     @staticmethod
     def launch():
-        argparser = ArgumentParser(prog='OSCR UI', description='The OSCR parser app.')
+        argparser = ArgumentParser(prog='oscr-general', description='OSCR General')
         argparser.add_argument(
             '--config_dir', type=str, required=False,
             help='Change configuration directory (must be readable and writable)')
@@ -35,7 +35,7 @@ class Launcher():
         sys.exit(exit_code)
 
 
-if __name__ == '__main__':
+def launch():
     freeze_support()
     try:
         set_start_method('spawn')
@@ -43,3 +43,7 @@ if __name__ == '__main__':
         if get_start_method() != 'spawn':
             set_start_method('spawn', force=True)
     Launcher.launch()
+
+
+if __name__ == '__main__':
+    launch()

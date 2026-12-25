@@ -22,7 +22,7 @@ class OSCRConfig():
         self.live_parser_scale: float = 1.0
         self.minimum_window_width: int = 1280
         self.minimum_window_height: int = 720
-        self.settings_file: str = 'OSCR_UI_settings.ini'
+        self.settings_file: str = 'OSCR_General_settings.ini'
         self.templog_folder_name: str = '_temp'
         self.templog_folder_path: Path = Path()
         self.ui_scale: float = 1.0

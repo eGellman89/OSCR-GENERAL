@@ -180,22 +180,22 @@ class OSCRUI():
             for env_name in ('APPDATA', 'USERPROFILE'):
                 config_basedir = os.getenv(env_name)
                 if config_basedir is not None:
-                    config_dir = Path(config_basedir, 'OSCR_UI')
+                    config_dir = Path(config_basedir, 'OSCR_General')
                     if self.setup_config_dir(config_dir) is None:
                         return config_dir
         else:
             config_basedir = os.getenv('XDG_CONFIG_HOME')
             if config_basedir is not None:
-                config_dir = Path(config_basedir, 'OSCR_UI')
+                config_dir = Path(config_basedir, 'OSCR_General')
                 if self.setup_config_dir(config_dir) is None:
                     return config_dir
             home_dir = os.getenv('HOME')
             if home_dir is None:
                 return
-            config_dir = Path(home_dir, '.config', 'OSCR_UI')
+            config_dir = Path(home_dir, '.config', 'OSCR_General')
             if self.setup_config_dir(config_dir) is None:
                 return config_dir
-            config_dir = Path(home_dir, '.oscr_ui')
+            config_dir = Path(home_dir, '.oscr_general')
             if self.setup_config_dir(config_dir) is None:
                 return config_dir
 
@@ -293,20 +293,20 @@ class OSCRUI():
         :return: QApplication, QWidget
         """
         app = QApplication(argv)
+        app.setApplicationName('OSCR General')
         QThread.currentThread().setPriority(QThread.Priority.TimeCriticalPriority)
-        font_database = QFontDatabase()
-        font_database.addApplicationFont(get_asset_path('Overpass-Bold.ttf', self.app_dir))
-        font_database.addApplicationFont(get_asset_path('Overpass-Medium.ttf', self.app_dir))
-        font_database.addApplicationFont(get_asset_path('Overpass-Regular.ttf', self.app_dir))
-        font_database.addApplicationFont(get_asset_path('RobotoMono-Regular.ttf', self.app_dir))
-        font_database.addApplicationFont(get_asset_path('RobotoMono-Medium.ttf', self.app_dir))
+        QFontDatabase.addApplicationFont(get_asset_path('Overpass-Bold.ttf', self.app_dir))
+        QFontDatabase.addApplicationFont(get_asset_path('Overpass-Medium.ttf', self.app_dir))
+        QFontDatabase.addApplicationFont(get_asset_path('Overpass-Regular.ttf', self.app_dir))
+        QFontDatabase.addApplicationFont(get_asset_path('RobotoMono-Regular.ttf', self.app_dir))
+        QFontDatabase.addApplicationFont(get_asset_path('RobotoMono-Medium.ttf', self.app_dir))
         app.setStyleSheet(self.theme.create_style_sheet(self.theme['app']['style']))
         window = QWidget()
         window.setMinimumSize(
                 self.config.ui_scale * self.config.minimum_window_width,
                 self.config.ui_scale * self.config.minimum_window_height)
         window.setWindowIcon(load_icon('oscr_icon_small.png', self.app_dir))
-        window.setWindowTitle('Open Source Combatlog Reader')
+        window.setWindowTitle('OSCR General')
         if self.settings.state__geometry:
             window.restoreGeometry(self.settings.state__geometry)
         window.closeEvent = self.main_window_close_callback

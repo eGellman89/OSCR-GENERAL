@@ -11,6 +11,10 @@
 .python-version
 .venv
 __pycache__
+*.log
+*.log.gz
+Combatlog*.txt
+/local-logs/
 build
 dist
 pkg/
