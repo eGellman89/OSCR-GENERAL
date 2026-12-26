@@ -1,6 +1,6 @@
 """Backend interface to the OSCR web server"""
 
-from gzip import compress as gzip__compress, decompress as gzip__decompress
+from gzip import decompress as gzip__decompress
 from json import JSONDecodeError, loads as json__loads
 from pathlib import Path
 from tempfile import NamedTemporaryFile as TempFile
@@ -10,10 +10,10 @@ from PySide6.QtCore import QObject, QThread, Signal, Slot
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QListWidgetItem
 
-from .apiclient import Ladder, OSCRApiClient, UploadResult
+from .apiclient import Ladder, OSCRApiClient
 from .config import OSCRConfig, OSCRSettings
 from .datamodels import LeagueTableModel, SortingProxy
-from .dialogs import DialogsWrapper, UploadresultDialog
+from .dialogs import DialogsWrapper
 from .parserbridge import ParserBridge
 from .textedit import format_datetime_str
 from .theme import AppTheme
@@ -67,8 +67,7 @@ class OSCRLeagueConnector(QObject):
 
     def __init__(
             self, widgets: WidgetManager, dialogs: DialogsWrapper, theme: AppTheme,
-            config: OSCRConfig, settings: OSCRSettings, parser: ParserBridge,
-            upload_dialog: UploadresultDialog):
+            config: OSCRConfig, settings: OSCRSettings, parser: ParserBridge):
         super().__init__()
         self._widgets: WidgetManager = widgets
         self._dialogs: DialogsWrapper = dialogs
@@ -76,7 +75,6 @@ class OSCRLeagueConnector(QObject):
         self._config: OSCRConfig = config
         self._settings: OSCRSettings = settings
         self._parser: ParserBridge = parser
-        self._upload_dialog: UploadresultDialog = upload_dialog
         self._api: OSCRApiClient = OSCRApiClient(
             OSCR_SERVER_BACKEND, self._config.templog_folder_path, self.handle_fetch_error)
         self._thread: FetchThread | None = None
@@ -137,19 +135,6 @@ class OSCRLeagueConnector(QObject):
                 if variant == 'Default':
                     self._widgets.variant_combo.setCurrentText('Default')
             self.status_message.emit(tr('Seasons fetched'), '')
-
-    def upload(self, combat: tuple[str, int, int]) -> UploadResult | None:
-        """
-        Upload a combat log located at path to the league tables
-
-        Parameters:
-        - :param combat: contains path to log file, start and end position of combat in log file
-        """
-        with open(combat[0], 'rb') as log_file:
-            log_file.seek(combat[1])
-            combatlog_data = gzip__compress(log_file.read(combat[2] - combat[1]))
-        response = self._api.upload_combatlog(combatlog_data)
-        return response
 
     def download(self, id: int) -> Path | None:
         """
@@ -358,33 +343,3 @@ class OSCRLeagueConnector(QObject):
             callback=lambda log_path: self._parser.analyze_log_file(log_path, hidden_path=True))
         self._thread.start()
         self.status_message.emit(tr('Downloading log file'), tr('Log file id:') + f' "{log_id}"')
-
-    def upload_callback(self):
-        """
-        Helper function to grab the current combat and upload it to the backend.
-        """
-        try:
-            current_combat = self._parser.current_combat
-        except IndexError:
-            return
-        if self._thread is not None and self._thread.isRunning():
-            self.status_message.emit(
-                tr('League busy'), tr('Please wait for the last league request to finish.'))
-            return
-        combat = (current_combat.log_file, current_combat.file_pos[0], current_combat.file_pos[1])
-        self._thread = FetchThread(self.upload, args=(combat,), callback=self._handle_upload)
-        self._thread.start()
-        self.status_message.emit(tr('Uploading log file'), '')
-
-    def _handle_upload(self, response: UploadResult | None):
-        """
-        Informs the user after upload.
-
-        Parameters:
-        - :param response: contains data about upload
-        """
-        if response is None:
-            self.status_message.emit(tr('Upload failed'), tr('Could not connect to the server.'))
-        else:
-            self.status_message.emit(tr('Upload performed'), '')
-            self._upload_dialog.show_dialog(response)

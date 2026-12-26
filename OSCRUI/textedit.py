@@ -1,5 +1,8 @@
 import os
 
+from OSCR import TREE_HEADER
+from OSCR.insights import METRICS
+
 
 def format_damage_tree_data(data, column: int) -> str:
     """
@@ -13,6 +16,8 @@ def format_damage_tree_data(data, column: int) -> str:
     """
     if data == '':
         return ''
+    if column >= len(TREE_HEADER):
+        return '—' if data is None else format(data, METRICS[column - len(TREE_HEADER)][2])
     if column == 0:
         if isinstance(data, tuple):
             return data[0] + data[1]

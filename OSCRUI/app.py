@@ -10,11 +10,15 @@ from PySide6.QtGui import (
     QCloseEvent, QFontDatabase, QIntValidator, QKeySequence, QResizeEvent, QShortcut)
 
 from OSCR import LIVE_TABLE_HEADER, TABLE_HEADER, TREE_HEADER, HEAL_TREE_HEADER
+from OSCR.analysis import Grouping
+from OSCR.insights import DamageReport
+from .analysiscontrols import AnalysisRange
 from .analysisgraphs import AnalysisGraphs
 from .analysistables import AnalysisTables
 from .config import OSCRConfig, OSCRSettings
 from .datamodels import SortingProxy, TreeModel, TreeSelectionModel
-from .dialogs import DetectionInfoDialog, DialogsWrapper, UploadresultDialog
+from .dialogs import DetectionInfoDialog, DialogsWrapper
+from .inspector import DamageInspector
 from .iofunctions import browse_path, get_asset_path, load_icon_series, load_icon
 from .liveparser import LiveParserWindow
 from .leagueconnector import OSCRLeagueConnector
@@ -73,7 +77,6 @@ class OSCRUI():
         self.tables: AnalysisTables = AnalysisTables(self.theme, self.settings)
         self.graphs: AnalysisGraphs = AnalysisGraphs(self.theme, self.settings)
         self.dialogs: DialogsWrapper = DialogsWrapper(self.window, self.theme)
-        self.upload_dialog: UploadresultDialog = UploadresultDialog(self.window, self.theme)
         self.detection_info: DetectionInfoDialog = DetectionInfoDialog(self.window, self.theme)
         self.status_bar: StatusBar = StatusBar(self.theme, self.window)
         self.live_parser: LiveParserWindow = LiveParserWindow(
@@ -85,8 +88,7 @@ class OSCRUI():
         self.parser.parser_status.connect(self.status_bar.parser_status)
         self.parser.status_message.connect(self.status_bar.status_message)
         self.league: OSCRLeagueConnector = OSCRLeagueConnector(
-            self.widgets, self.dialogs, self.theme, self.config, self.settings, self.parser,
-            self.upload_dialog)
+            self.widgets, self.dialogs, self.theme, self.config, self.settings, self.parser)
         self.league.status_message.connect(self.status_bar.status_message)
         self.sidebar: OSCRLeftSidebar = OSCRLeftSidebar(
             version, self.window, self.parser, self.detection_info, self.dialogs, self.widgets,
@@ -126,7 +128,6 @@ class OSCRUI():
             'parser-ready': 'parser-ready.svg',
             'export-parse': 'export.svg',
             'copy': 'copy.svg',
-            'ladder': 'ladder.svg',
             'star-plus': 'star_plus.svg',
             'star-minus': 'star_minus.svg',
             'stocd': 'section31badge.png',
@@ -225,8 +226,8 @@ class OSCRUI():
         """
         Width of the sidebar.
         """
-        return int(
-            self.theme.opt.sidebar_item_width * self.window.width() * self.config.ui_scale)
+        # The window dimensions already include the user's UI scale.
+        return round(self.theme.opt.sidebar_item_width * self.window.width())
 
     def main_window_close_callback(self, event: QCloseEvent):
         """
@@ -257,6 +258,28 @@ class OSCRUI():
         formatted_path = format_path(logpath_entry.text())
         self.settings.sto_log_path = formatted_path
         logpath_entry.setText(formatted_path)
+
+    def inspect_damage(self):
+        analysis = self.parser.analysis
+        tab = self.widgets.analysis_tree_tabber.currentIndex()
+        if analysis is None or tab >= 2:
+            return
+        table = self.tables.get_analysis_table(tab)
+        model = table.model()
+        current = table.currentIndex()
+        candidates = table.selectedIndexes()
+        if current.isValid() and table.selectionModel().isSelected(current):
+            candidates.insert(0, current)
+        item = next((idx.internalPointer() for idx in candidates
+                     if idx.internalPointer() not in (model._player, model._npc)), None)
+        if item is None:
+            actors = model._player._children or model._npc._children
+            if not actors:
+                return
+            item = max(actors, key=lambda actor: actor.data[2])
+        dialog = DamageInspector(self.window, self.theme, DamageReport(analysis, item), item)
+        dialog.peak_selected.connect(self.widgets.analysis_range.select)
+        dialog.open()
 
     def copy_analysis_table_callback(self):
         """
@@ -292,7 +315,7 @@ class OSCRUI():
 
         :return: QApplication, QWidget
         """
-        app = QApplication(argv)
+        app = QApplication.instance() or QApplication(argv)
         app.setApplicationName('OSCR General')
         QThread.currentThread().setPriority(QThread.Priority.TimeCriticalPriority)
         QFontDatabase.addApplicationFont(get_asset_path('Overpass-Bold.ttf', self.app_dir))
@@ -417,6 +440,8 @@ class OSCRUI():
 
         self.widgets.main_menu_buttons[0].clicked.connect(lambda: self.widgets.switch_main_tab(0))
         self.widgets.main_menu_buttons[1].clicked.connect(lambda: self.widgets.switch_main_tab(1))
+        self.widgets.main_menu_buttons[2].setToolTip(tr(
+            'Browse official standings and download public logs. Local logs stay on this device.'))
         self.widgets.main_menu_buttons[2].clicked.connect(lambda: self.widgets.switch_main_tab(2))
         self.widgets.main_menu_buttons[2].clicked.connect(
             lambda: self.league.fetch_and_insert_maps())
@@ -451,6 +476,7 @@ class OSCRUI():
         o_tabber.addTab(self.graphs.dps_bar_plot, 'BAR')
         o_tabber.addTab(self.graphs.dps_graph_plot, 'DPS')
         o_tabber.addTab(self.graphs.dmg_bar_plot, 'DMG')
+        o_tabber.addTab(self.graphs.hps_bar_plot, 'HPS')
         o_tabber.setMinimumHeight(self.sidebar_item_width * 0.8)
         splitter.addWidget(o_tabber)
         splitter.setStretchFactor(0, self.theme.opt.overview_graph_stretch)
@@ -470,21 +496,23 @@ class OSCRUI():
                 'toggle': False},
             tr('Damage Graph'): {
                 'callback': lambda: self.widgets.switch_overview_tab(2), 'align': ACENTER,
+                'toggle': False},
+            tr('All Players'): {
+                'callback': lambda: self.widgets.switch_overview_tab(3), 'align': ACENTER,
                 'toggle': False}
         }
         switcher, buttons = create_button_series(self.theme, switch_style, 'tab_button', ret=True)
         switcher.setContentsMargins(0, self.theme['defaults']['margin'], 0, 0)
         switch_frame.setLayout(switcher)
         self.widgets.overview_menu_buttons = buttons
+        buttons[3].setToolTip(tr(
+            'Include healers and recipients, even without attacks. Show HPS over the full log.'))
         icon_layout = QHBoxLayout()
         icon_layout.setContentsMargins(0, 0, 0, 0)
         icon_layout.setSpacing(self.theme['defaults']['csp'])
         copy_button = create_icon_button(self.theme, 'copy', tr('Copy Result'))
         copy_button.clicked.connect(self.parser.copy_summary_data)
         icon_layout.addWidget(copy_button)
-        ladder_button = create_icon_button(self.theme, 'ladder', tr('Upload Result'))
-        ladder_button.clicked.connect(self.league.upload_callback)
-        icon_layout.addWidget(ladder_button)
         switch_layout.addLayout(icon_layout, 0, 2, alignment=ARIGHT | ABOTTOM)
         switch_layout.setColumnStretch(2, 1)
         table_frame = create_frame(self.theme, size_policy=SMINMIN)
@@ -511,6 +539,7 @@ class OSCRUI():
             h = splitter.height()
             splitter.setSizes((h * 0.5, h * 0.5))
         self.widgets.overview_tabber = o_tabber
+        o_tabber.currentChanged.connect(self.parser.change_overview)
 
     def create_analysis_tab(
             self, graph_frame: QFrame, tree_frame: QFrame, tree_model: TreeModel,
@@ -535,16 +564,13 @@ class OSCRUI():
         plot_bundle_layout.setContentsMargins(0, 0, 0, 0)
         plot_bundle_layout.setSpacing(0)
         plot_bundle_layout.setSizeConstraint(QLayout.SizeConstraint.SetMaximumSize)
-        plot_legend_frame = create_frame(self.theme)
-        plot_legend_layout = QHBoxLayout()
-        plot_legend_layout.setContentsMargins(0, 0, 0, 0)
-        plot_legend_layout.setSpacing(2 * self.theme['defaults']['margin'])
-        plot_legend_frame.setLayout(plot_legend_layout)
         plot_widget = AnalysisPlot(self.theme, self.theme['plot']['color_cycler'])
+        plot_widget.range_preview.connect(self.widgets.analysis_range.preview)
+        plot_widget.range_selected.connect(self.widgets.analysis_range.select)
+        plot_widget.reset_requested.connect(self.widgets.analysis_range.reset)
         plot_widget.setStyleSheet(self.theme.get_style('plot_widget_nullifier'))
         plot_widget.setSizePolicy(SMINMAX)
         plot_bundle_layout.addWidget(plot_widget)
-        plot_bundle_layout.addWidget(plot_legend_frame, alignment=AHCENTER)
         plot_bundle_frame.setLayout(plot_bundle_layout)
         graph_layout.addWidget(plot_bundle_frame, stretch=1)
 
@@ -553,12 +579,11 @@ class OSCRUI():
         plot_button_layout.setContentsMargins(0, 0, 0, 0)
         plot_button_layout.setSpacing(0)
         plot_button_layout.setAlignment(AVCENTER)
-        freeze_button = create_icon_button(self.theme, 'freeze', tr('Freeze Graph'))
+        freeze_button = create_icon_button(self.theme, 'freeze', tr('Freeze row comparisons'))
         freeze_button.setCheckable(True)
-        freeze_button.setChecked(True)
         freeze_button.clicked.connect(plot_widget.toggle_freeze)
         plot_button_layout.addWidget(freeze_button, alignment=ABOTTOM)
-        clear_button = create_icon_button(self.theme, 'clear-plot', tr('Clear Graph'))
+        clear_button = create_icon_button(self.theme, 'clear-plot', tr('Clear row comparisons'))
         clear_button.clicked.connect(plot_widget.clear)
         plot_button_layout.addWidget(clear_button, alignment=ATOP)
         plot_button_frame.setLayout(plot_button_layout)
@@ -602,6 +627,30 @@ class OSCRUI():
         switch_layout = QGridLayout()
         switch_layout.setContentsMargins(0, 0, 0, 0)
         layout.addLayout(switch_layout)
+        grouping = create_combo_box(self.theme)
+        grouping.setAccessibleName(tr('Group analysis by'))
+        grouping.addItem(tr('By Source'), Grouping.SOURCE.value)
+        grouping.addItem(tr('By Ability'), Grouping.ABILITY.value)
+        grouping.addItem(tr('By Target'), Grouping.TARGET.value)
+        grouping.setToolTip(tr(
+            'Group each player or NPC by source, ability or target. Incoming tables always '
+            'start with the recipient. By Target groups their attackers by owner.'))
+        grouping.setEnabled(False)
+        self.widgets.analysis_grouping = grouping
+        tools = QHBoxLayout()
+        tools.setContentsMargins(0, 0, 0, 0)
+        tools.addWidget(grouping)
+        inspect = create_button(self.theme, tr('Inspect'), 'toggle_button', {
+            'margin': 0, 'padding': (3, 8, 1, 8), 'font': ('Overpass', 11, 'medium')})
+        inspect.setToolTip(tr(
+            'Inspect the selected damage row, or the highest damage actor if nothing is selected.'))
+        inspect.setEnabled(False)
+        inspect.clicked.connect(self.inspect_damage)
+        self.widgets.inspect_button = inspect
+        tools.addWidget(inspect)
+        switch_layout.addLayout(tools, 0, 0, alignment=ALEFT | ABOTTOM)
+        self.widgets.analysis_range = AnalysisRange(self.theme)
+        layout.addWidget(self.widgets.analysis_range)
         splitter = QSplitter(OVERTICAL)
         splitter.setStyleSheet(self.theme.get_style_class('QSplitter', 'splitter'))
         splitter.setChildrenCollapsible(False)
@@ -668,14 +717,20 @@ class OSCRUI():
         switch_layout.addLayout(copy_layout, 0, 2, alignment=ARIGHT | ABOTTOM)
         switch_layout.setColumnStretch(2, 1)
 
-        self.tables.damage_out_table, _ = self.create_analysis_tab(
+        self.tables.damage_out_table, self.graphs.damage_out_plot = self.create_analysis_tab(
             dout_graph_frame, dout_tree_frame, self.parser.damage_out_model, is_heal_table=False)
-        self.tables.damage_in_table, _ = self.create_analysis_tab(
+        self.tables.damage_in_table, self.graphs.damage_in_plot = self.create_analysis_tab(
             dtaken_graph_frame, dtaken_tree_frame, self.parser.damage_in_model, is_heal_table=False)
-        self.tables.heal_out_table, _ = self.create_analysis_tab(
+        self.tables.heal_out_table, self.graphs.heal_out_plot = self.create_analysis_tab(
             hout_graph_frame, hout_tree_frame, self.parser.heal_out_model, is_heal_table=True)
-        self.tables.heal_in_table, _ = self.create_analysis_tab(
+        self.tables.heal_in_table, self.graphs.heal_in_plot = self.create_analysis_tab(
             hin_graph_frame, hin_tree_frame, self.parser.heal_in_model, is_heal_table=True)
+        grouping.currentIndexChanged.connect(self.parser.change_grouping)
+        self.widgets.analysis_range.interval_changed.connect(self.parser.change_interval)
+        self.widgets.analysis_range.metrics_button.toggled.connect(self.parser.change_metrics)
+        a_tree_tabber.currentChanged.connect(self.widgets.analysis_range.set_tab)
+        a_tree_tabber.currentChanged.connect(lambda tab: inspect.setVisible(tab < 2))
+        self.widgets.main_tabber.currentChanged.connect(self.parser.open_analysis)
 
         a_frame.setLayout(layout)
         if self.settings.state__analysis_splitter:
@@ -964,7 +1019,7 @@ class OSCRUI():
         overview_tab_label = create_label(self.theme, tr('Default Overview Tab:'), 'label_subhead')
         sec_1.addWidget(overview_tab_label, 12, 0, alignment=ARIGHT)
         overview_tab_combo = create_combo_box(self.theme, style_override={'font': '@small_text'})
-        overview_tab_combo.addItems((tr('DPS Bar'), tr('DPS Graph'), tr('Damage Graph')))
+        overview_tab_combo.addItems(tr(('DPS Bar', 'DPS Graph', 'Damage Graph', 'All Players')))
         overview_tab_combo.setCurrentIndex(self.settings.first_overview_tab)
         overview_tab_combo.currentIndexChanged.connect(
             lambda new_index: self.settings.set('first_overview_tab', new_index))

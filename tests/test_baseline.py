@@ -8,6 +8,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from OSCR import OSCR
+from OSCR.analysis import CombatAnalysis, Grouping
 
 
 class ParserTest(TestCase):
@@ -29,6 +30,20 @@ class ParserTest(TestCase):
             self.assertEqual(player.combat_time, 19)
             self.assertAlmostEqual(player.DPS, 2000 / 19)
             self.assertEqual(player.DMG_graph_data.sum(), player.total_damage)
+            analysis = CombatAnalysis(combat)
+            for grouping in Grouping:
+                actor = analysis.tree(grouping).get_child(0).get_child(0)
+                self.assertEqual(actor.data[2], player.total_damage)
+                self.assertEqual(actor.data[1], player.DPS)
+                self.assertEqual(actor.graph_data.sum(), player.total_damage)
+            actor = analysis.tree(Grouping.ABILITY).get_child(0).get_child(0)
+            self.assertEqual(actor.child_count, 1)
+            pulse = actor.get_child(0)
+            self.assertEqual(pulse.data[0][0], 'Pulse')
+            self.assertEqual(pulse.data[2], 2000)
+            self.assertEqual(
+                {child.data[0][0]: child.data[2] for child in pulse._children},
+                {'Direct': 1000, 'Anomaly': 1000})
 
 
 class DesktopTest(TestCase):

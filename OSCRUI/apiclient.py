@@ -42,42 +42,13 @@ class LadderEntry():
             f'combatlog_id={self.combatlog_id}>')
 
 
-class UploadEntry():
-    """Represents a newly created or rejected ladder entry"""
+class _ReadOnlyLeagueSession(Session):
+    """Allow only bodyless reads, including redirected requests."""
 
-    __slots__ = ('name', 'updated', 'detail', 'value')
-
-    def __init__(self, name: str, updated: bool, detail: str, value: float):
-        self.name: str = name
-        self.updated: bool = updated
-        self.detail: str = detail
-        self.value: float = value
-
-    def __repr__(self) -> str:
-        return f'<UploadEntry name="{self.name}" updated={self.updated}>'
-
-
-class UploadResult():
-    """Contains information about upload attempt"""
-
-    __slots__ = ('detail', 'combatlog_id', 'entries')
-
-    def __init__(self, detail: str, combatlog_id: int):
-        self.detail: str = detail
-        self.combatlog_id: int = combatlog_id
-        self.entries: list[UploadEntry] = list()
-
-    def add_entry(self, entry: UploadEntry):
-        """
-        Adds an entry to the list of entries.
-
-        Parameters:
-        - :param entry: entry to add
-        """
-        self.entries.append(entry)
-
-    def __repr__(self) -> str:
-        return f'<UploadResult detail="{self.detail}" combatlog_id={self.combatlog_id}>'
+    def send(self, request, **kwargs):
+        if request.method != 'GET' or request.body is not None:
+            raise ValueError('League access is read-only.')
+        return super().send(request, **kwargs)
 
 
 class OSCRApiClient():
@@ -89,7 +60,7 @@ class OSCRApiClient():
         self.backend_url: str = backend_url
         self.temp_log_dir: str = str(temp_log_dir)
         self.error_handler: Callable[[BaseException], Any] = error_handler
-        self._session: Session = Session()
+        self._session = _ReadOnlyLeagueSession()
         self._session.headers['Accept'] = 'application/json'
 
     def variants(self, ordering: str = '') -> list[str] | None:
@@ -164,28 +135,6 @@ class OSCRApiClient():
             entries.append(LadderEntry(
                 entry['ladder_rank'], entry['date'], entry['data'], entry['combatlog']))
         return entries
-
-    def upload_combatlog(self, combatlog_data: bytes) -> UploadResult | None:
-        """
-        Uploads combatlog to server and receives server response for uploaded combatlog.
-
-        Parameters:
-        - :param combatlog_data: gzip compressed combatlog
-        """
-        try:
-            response = self._session.post(
-                f'{self.backend_url}/combatlog/uploadv2/', files={'file': combatlog_data},
-                timeout=(3, 60))
-            response.raise_for_status()
-            response_data = response.json()
-        except BaseException as e:
-            self.error_handler(e)
-            return
-        result = UploadResult(response_data['detail'], response_data['combatlog'])
-        for entry in response_data['results']:
-            result.add_entry(
-                UploadEntry(entry['name'], entry['updated'], entry['detail'], entry['value']))
-        return result
 
     def download_combatlog(self, combatlog_id: int) -> bytes | None:
         """

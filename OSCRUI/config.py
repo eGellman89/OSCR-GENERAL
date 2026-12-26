@@ -104,7 +104,8 @@ class OSCRSettings():
                         list_element_type = str
                     item_list = self._settings.value(setting_id, type=list)
                     if list_element_type is bool:
-                        items = [True if el == 'true' else False for el in item_list]
+                        # QSettings returns cached booleans or strings read from disk.
+                        items = [el is True or el == 'true' for el in item_list]
                         setattr(self, setting, items)
                     else:
                         setattr(self, setting, [list_element_type(el) for el in item_list])

@@ -3,6 +3,7 @@ from pyqtgraph import BarGraphItem, mkPen
 
 from .config import OSCRSettings
 from .theme import AppTheme
+from .translation import tr
 from .widgets import AnalysisPlot, LegendPlot
 
 
@@ -16,10 +17,15 @@ class AnalysisGraphs():
         self.dps_bar_plot: LegendPlot
         self.dps_graph_plot: LegendPlot
         self.dmg_bar_plot: LegendPlot
+        self.hps_bar_plot: LegendPlot
         self.damage_out_plot: AnalysisPlot
         self.damage_in_plot: AnalysisPlot
         self.heal_out_plot: AnalysisPlot
         self.heal_in_plot: AnalysisPlot
+
+    @property
+    def analysis_plots(self):
+        return self.damage_out_plot, self.damage_in_plot, self.heal_out_plot, self.heal_in_plot
 
     def create_overview_plots(self):
         """
@@ -29,6 +35,7 @@ class AnalysisGraphs():
         self.dps_bar_plot.set_padding_fraction(0.01)
         self.dps_graph_plot = LegendPlot(self._theme, x_unit='s')
         self.dmg_bar_plot = LegendPlot(self._theme, x_unit='s')
+        self.hps_bar_plot = LegendPlot(self._theme, y_font='app')
 
     def clear_overview_plots(self):
         """
@@ -37,6 +44,23 @@ class AnalysisGraphs():
         self.dps_bar_plot.clear()
         self.dps_graph_plot.clear()
         self.dmg_bar_plot.clear()
+        self.hps_bar_plot.clear()
+
+    def plot_encounter_hps(self, players, duration: float):
+        """Show the encounter rate even for players without an outgoing attack span."""
+        table = [(p.name, p.handle, p.encounter_hps) for p in players]
+        if not table:
+            self.hps_bar_plot.clear()
+            return
+        color = '#89b177'
+        self.plot_horizontal_bar(table, self.hps_bar_plot, color)
+        caption = f'{tr("Encounter HPS")}  ·  {duration:.1f} s'
+        if not duration:
+            caption = tr('Rates unavailable for a zero-duration fight')
+        elif not any(p.total_heals for p in players):
+            caption = tr('No outgoing player heals in this fight')
+        self.hps_bar_plot.create_legend([(color, caption)])
+        self.hps_bar_plot.show_plot()
 
     def plot_overview_data(
             self, overview_table: list[list], dps_graph_data: dict[str, tuple],
@@ -57,7 +81,7 @@ class AnalysisGraphs():
         self.plot_grouped_bars(dmg_bar_data, time_data, self.dmg_bar_plot)
         self.dmg_bar_plot.show_plot()
 
-    def plot_horizontal_bar(self, table: list[list], plot_widget: LegendPlot):
+    def plot_horizontal_bar(self, table: list, plot_widget: LegendPlot, color=None):
         """
         Creates bar plot from table and returns layout in which the graph was inserted.
 
@@ -70,9 +94,10 @@ class AnalysisGraphs():
         plot_widget.set_axis_ticks('left', y_annotations)
         x = tuple(line[2] for line in table)
         y = tuple(range(1, len(x) + 1))
-        plot_widget.set_x_range(0, max(x) * 1.05, padding=0)
+        plot_widget.set_x_range(0, max(1, max(x) * 1.05), padding=0)
         bars = BarGraphItem(
-                x0=0, y=y, height=0.75, width=x, brush=self._theme['defaults']['mfg'], pen=None)
+                x0=0, y=y, height=0.75, width=x, brush=color or self._theme['defaults']['mfg'],
+                pen=None)
         plot_widget.clear()
         plot_widget.add_item(bars)
 

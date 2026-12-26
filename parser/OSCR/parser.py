@@ -8,6 +8,45 @@ from .datamodels import (
 from .utilities import bundle, get_handle_from_id, get_player_handle, to_microseconds
 
 
+def is_heal(line: LogLine) -> bool:
+    """Use the same shield and hull rules for the original parse and interactive views."""
+    return line.magnitude < 0 and (
+        line.type == 'HitPoints' or (line.type == 'Shield' and line.magnitude2 >= 0))
+
+
+def record_heal(row: HealTableRow, line: LogLine, critical: bool):
+    magnitude = abs(line.magnitude)
+    row.total_heal += magnitude
+    row.heal_ticks += 1
+    row.critical_heals += critical
+    if line.type == 'Shield':
+        row.shield_heal += magnitude
+        row.shield_heal_ticks += 1
+    else:
+        row.hull_heal += magnitude
+        row.hull_heal_ticks += 1
+    row.max_one_heal = max(row.max_one_heal, magnitude)
+
+
+def record_damage(row: DamageTableRow, line: LogLine, flags: tuple):
+    critical, miss, flank, kill, _, _ = flags
+    magnitude = abs(line.magnitude)
+    row.total_damage += magnitude
+    row.total_attacks += 1
+    if line.type == 'Shield':
+        row.total_shield_damage += magnitude
+        row.shield_attacks += 1
+    else:
+        row.total_hull_damage += magnitude
+        row.hull_attacks += 1
+        row.total_base_damage += abs(line.magnitude2)
+    row.max_one_hit = max(row.max_one_hit, magnitude)
+    row.misses += miss
+    row.flank_num += flank
+    row.crit_num += critical
+    row.kills += kill
+
+
 def analyze_combat(combat: Combat) -> Combat:
     """
     Fully analyzes the given combat and returns it.
@@ -22,55 +61,29 @@ def analyze_combat(combat: Combat) -> Combat:
     combat_duration_sec = int(combat_duration_delta.total_seconds()) + 1  # round up to full second
     total_graph_points = int(combat_duration_delta.total_seconds() // combat.graph_resolution + 2)
     combat_start: datetime = combat.log_data[0].timestamp
-    relative_combat_sec = 0
-    for line in combat.log_data:
+    earliest = latest = combat_start
+    combat.analyzed_line_count = len(combat.log_data)
+    for line_number, line in enumerate(combat.log_data, 1):
         timestamp: datetime = line.timestamp
+        if timestamp > latest:
+            latest = timestamp
+        elif timestamp < earliest:
+            earliest = timestamp
         player_attacks = line.owner_id.startswith('P')
         player_attacked = line.target_id.startswith('P')
-        is_shield_line = line.type == 'Shield'
-        crit_flag, miss_flag, flank_flag, kill_flag, _, _ = get_flags(line.flags)
-        is_heal = (
-                (line.type == 'HitPoints' and line.magnitude < 0)
-                or (is_shield_line and line.magnitude < 0 and line.magnitude2 >= 0))
-
+        flags = get_flags(line.flags)
         relative_combat_sec = (timestamp - combat_start).seconds
+        magnitude = abs(line.magnitude)
 
-        # HEALS
-        if is_heal:
+        healing = is_heal(line)
+        if healing:
             target_item, ability_target = get_outgoing_target_row(
                 heal_out_model, line, player_attacks, HealTableRow, combat_duration_sec)
             source_item, source_ability = get_incoming_target_row(
                 heal_in_model, line, player_attacked, HealTableRow, combat_duration_sec)
 
-            if crit_flag:
-                ability_target.critical_heals += 1
-                source_ability.critical_heals += 1
-
-            magnitude = abs(line.magnitude)
-            ability_target.total_heal += magnitude
-            ability_target.heal_ticks += 1
-            source_ability.total_heal += magnitude
-            source_ability.heal_ticks += 1
-            if is_shield_line:
-                ability_target.shield_heal += magnitude
-                ability_target.shield_heal_ticks += 1
-                source_ability.shield_heal += magnitude
-                source_ability.shield_heal_ticks += 1
-            else:
-                ability_target.hull_heal += magnitude
-                ability_target.hull_heal_ticks += 1
-                source_ability.hull_heal += magnitude
-                source_ability.hull_heal_ticks += 1
-
-            if magnitude > ability_target.max_one_heal:
-                ability_target.max_one_heal = magnitude
-            if magnitude > source_ability.max_one_heal:
-                source_ability.max_one_heal = magnitude
-
-            target_item.graph_data[relative_combat_sec] += magnitude
-            source_item.graph_data[relative_combat_sec] += magnitude
-
-        # DAMAGE
+            record_heal(ability_target, line, flags[0])
+            record_heal(source_ability, line, flags[0])
         else:
             target_item, ability_target = get_outgoing_target_row(
                 dmg_out_model, line, player_attacks, DamageTableRow, combat_duration_sec)
@@ -90,33 +103,8 @@ def analyze_combat(combat: Combat) -> Combat:
                     except KeyError:
                         actor_combat_durations[line.source_id] = [timestamp, timestamp]
 
-            # get table data
-            magnitude = abs(line.magnitude)
-            magnitude2 = abs(line.magnitude2)
-            ability_target.total_damage += magnitude
-            ability_target.total_attacks += 1
-            source_ability.total_damage += magnitude
-            source_ability.total_attacks += 1
-            if is_shield_line:
-                ability_target.total_shield_damage += magnitude
-                ability_target.shield_attacks += 1
-                source_ability.total_shield_damage += magnitude
-                source_ability.shield_attacks += 1
-            else:
-                ability_target.total_hull_damage += magnitude
-                source_ability.total_hull_damage += magnitude
-                ability_target.hull_attacks += 1
-                source_ability.hull_attacks += 1
-                ability_target.total_base_damage += magnitude2
-                source_ability.total_base_damage += magnitude2
-
-            if magnitude > ability_target.max_one_hit:
-                ability_target.max_one_hit = magnitude
-            if magnitude > source_ability.max_one_hit:
-                source_ability.max_one_hit = magnitude
-
-            target_item.graph_data[relative_combat_sec] += magnitude
-            source_item.graph_data[relative_combat_sec] += magnitude
+            record_damage(ability_target, line, flags)
+            record_damage(source_ability, line, flags)
 
             # overview graph data
             if player_attacks:
@@ -128,26 +116,24 @@ def analyze_combat(combat: Combat) -> Combat:
                         total_graph_points, float64)
                     combat.overview_graphs[get_player_handle(line.owner_id)][time_idx] += magnitude
 
-            if miss_flag:
-                ability_target.misses += 1
-                source_ability.misses += 1
-            if flank_flag:
-                ability_target.flank_num += 1
-                source_ability.flank_num += 1
-            if crit_flag:
-                ability_target.crit_num += 1
-                source_ability.crit_num += 1
-            if kill_flag:
-                ability_target.kills += 1
-                source_ability.kills += 1
-                if (line.target_name == 'Borg Queen Octahedron'
-                        or (line.target_id == '*' and (line.owner_name == 'Borg Queen Octahedron'
-                            or line.source_name == 'Borg Queen Octahedron'))):
-                    if combat.map_is_hive_space():
-                        combat_duration_delta = line.timestamp - combat.log_data[0].timestamp
-                        combat.end_time = line.timestamp
-                        break  # ignore all lines after the Queen kill line in the Hive Space queue
+        target_item.graph_data[relative_combat_sec] += magnitude
+        source_item.graph_data[relative_combat_sec] += magnitude
 
+        if flags[3] and not healing and (
+                line.target_name == 'Borg Queen Octahedron'
+                or (line.target_id == '*' and 'Borg Queen Octahedron' in (
+                    line.owner_name, line.source_name))):
+            if combat.map_is_hive_space():
+                combat_duration_delta = line.timestamp - combat_start
+                combat.end_time = line.timestamp
+                # A later event can share the killing blow's exact timestamp.
+                combat.analyzed_line_count = line_number
+                break
+
+    # The file's final line can precede another event by a few ticks. Cover
+    # those ticks in local views without altering recorded league times.
+    combat.analysis_start = min(earliest, combat.start_time)
+    combat.analysis_end = max(latest, combat.end_time)
     combat.meta['log_duration'] = combat_duration_delta.total_seconds()
     overview_graph_intervals: dict[str, tuple] = dict()
     first_player_shot: list[datetime] = list()
@@ -375,22 +361,24 @@ def calculate_heal_row_stats(row: HealTableRow, combat_time: float) -> tuple:
         row.hull_heal_ticks, row.shield_heal_ticks)
 
 
-def combine_children_damage_stats(item: TreeItem):
-    """
-    Combines the stats of the children items intelligently. Absolute numbers are summed,
-    percentages are averaged.
+def _row_label(data):
+    if isinstance(data, (str, tuple)):
+        return data
+    return data.name, data.handle, data.id[0]
 
-    Parameters:
-    - :param item: item to retrieve children data from; item.data must be string containing the
-    ability name
-    """
-    children_data = tuple(zip(*item._children))
+
+def combine_children_damage_stats(item: TreeItem):
+    item.data = combine_damage_rows(_row_label(item.data), item._children)
+
+
+def combine_damage_rows(label, rows, combat_time: float | None = None) -> tuple:
+    """Recompute rates from summed counts, including when combining hidden branches."""
+    children_data = tuple(zip(*rows))
     result_data = [None] * 22
-    combat_time = result_data[19] = children_data[19][0]
-    if isinstance(item.data, (str, tuple)):
-        result_data[0] = item.data
-    else:
-        result_data[0] = (item.data.name, item.data.handle, item.data.id[0])
+    if combat_time is None:
+        combat_time = children_data[19][0]
+    result_data[19] = combat_time
+    result_data[0] = label
     for index in (2, 8, 9, 10, 11, 12, 13, 15, 17, 20, 21):
         result_data[index] = sum(children_data[index])
     result_data[4] = max(children_data[4])  # max_one_hit
@@ -417,25 +405,21 @@ def combine_children_damage_stats(item: TreeItem):
         result_data[5] = 0.0
         result_data[6] = 0.0
         result_data[7] = 0.0
-    item.data = tuple(result_data)
+    return tuple(result_data)
 
 
 def combine_children_heal_stats(item: TreeItem):
-    """
-    Combines the stats of the children items intelligently. Absolute numbers are summed,
-    percentages are averaged.
+    item.data = combine_heal_rows(_row_label(item.data), item._children)
 
-    Parameters:
-    - :param item: item to retrieve children data from; item.data must be string containing the
-    ability name
-    """
-    children_data = tuple(zip(*item._children))
+
+def combine_heal_rows(label, rows, combat_time: float | None = None) -> tuple:
+    """Combine healing totals using the same duration for every contributing source."""
+    children_data = tuple(zip(*rows))
     result_data = [None] * 14
-    combat_time = result_data[11] = children_data[11][0]
-    if isinstance(item.data, (str, tuple)):
-        result_data[0] = item.data
-    else:
-        result_data[0] = (item.data.name, item.data.handle, item.data.id[0])
+    if combat_time is None:
+        combat_time = children_data[11][0]
+    result_data[11] = combat_time
+    result_data[0] = label
     for index in (2, 3, 5, 9, 10, 12, 13):
         result_data[index] = sum(children_data[index])
     result_data[7] = max(children_data[7])  # max_one_heal
@@ -451,7 +435,7 @@ def combine_children_heal_stats(item: TreeItem):
         result_data[8] = result_data[10] / result_data[12]  # critical_heals
     except ZeroDivisionError:
         result_data[8] = 0.0
-    item.data = tuple(result_data)
+    return tuple(result_data)
 
 
 def merge_single_lines(tree_model: TreeModel):

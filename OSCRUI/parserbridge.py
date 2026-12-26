@@ -8,8 +8,10 @@ from PySide6.QtWidgets import QApplication
 
 from OSCR import (
     compose_logfile as oscr__compose_logfile, OSCR, extract_bytes as oscr__extract_bytes,
-    repair_logfile as oscr__repair_logfile, TABLE_HEADER)
+    repair_logfile as oscr__repair_logfile)
+from OSCR.analysis import CombatAnalysis, Grouping
 from OSCR.combat import Combat
+from OSCR.insights import encounter_title
 
 from .analysisgraphs import AnalysisGraphs
 from .analysistables import AnalysisTables
@@ -53,9 +55,12 @@ class ParserBridge(QObject):
         self._thread: Thread | None = None
         self.analyzed_combats: CombatModel = CombatModel()
         self.current_combat_id: int = -1
+        self._displayed_combat: Combat | None = None
+        self._analysis: CombatAnalysis | None = None
+        self._showing_all: bool | None = None
         self.overview_table_model: OverviewTableModel = OverviewTableModel()
         self.damage_out_model: DamageTreeModel = DamageTreeModel()
-        self.damage_in_model: DamageTreeModel = DamageTreeModel()
+        self.damage_in_model: DamageTreeModel = DamageTreeModel(incoming=True)
         self.heal_out_model: HealTreeModel = HealTreeModel()
         self.heal_in_model: HealTreeModel = HealTreeModel()
         self._widgets: WidgetManager = widgets
@@ -82,6 +87,10 @@ class ParserBridge(QObject):
     @property
     def combat_list(self) -> list[Combat]:
         return self._parser.combats
+
+    @property
+    def analysis(self) -> CombatAnalysis | None:
+        return self._analysis
 
     @property
     def current_combat(self) -> Combat:
@@ -149,6 +158,12 @@ class ParserBridge(QObject):
             self._global_settings.log_path = str(path)
 
         self._parser.reset_parser()
+        self.current_combat_id = -1
+        self.set_analysis_combat(None)
+        self.overview_table_model.clear()
+        self._graphs.clear_overview_plots()
+        self._widgets.log_duration_value.clear()
+        self._widgets.player_duration_value.clear()
         self.analyzed_combats.clear()
         self._parser.log_path = str(path)
         # Only analyze 1 combat for best performance, see self.insert_combat for remaining combats
@@ -191,7 +206,7 @@ class ParserBridge(QObject):
         combat_time = combat.start_time
         date = f'{combat_time.year}-{combat_time.month:02d}-{combat_time.day:02d}'
         time = f'{combat_time.hour:02d}:{combat_time.minute:02d}:{combat_time.second:02d}'
-        self.analyzed_combats.insert_item((combat.id, combat.map, date, time, difficulty))
+        self.analyzed_combats.insert_item((combat.id, encounter_title(combat), date, time, difficulty))
         if len(combat.meta['broken_lines']) > 0:
             desc = (
                 tr('The log data of combat') + f' "{combat.id}" '
@@ -205,19 +220,59 @@ class ParserBridge(QObject):
             self.show_info(tr('Combat analyzed'), tr('Successfully analyzed combat with id 0.'))
             self.analyze_log_background(self._global_settings.combats_to_parse - 1)
 
-    def populate_analysis(self, combat: Combat):
-        """
-        Inserts the data of `combat` into the analysis treeview tables by replacing the underlying
-        datamodel.
+    def set_analysis_combat(self, combat: Combat | None):
+        """Discard the previous encounter's rows, comparison series and interval."""
+        self._displayed_combat = combat
+        self._analysis = None
+        self._showing_all = None
+        duration = combat.analysis_duration if combat is not None else None
+        self._widgets.analysis_range.set_combat(duration)
+        self._widgets.analysis_grouping.setEnabled(combat is not None)
+        self._widgets.inspect_button.setEnabled(False)
+        for tab, plot in enumerate(self._graphs.analysis_plots):
+            self._tables.get_analysis_table(tab).model().set_data(None)
+            plot.set_combat(None)
+        self.open_analysis(self._widgets.main_tabber.currentIndex())
 
-        Parameters:
-        - :param combat: combat containing the data to show
-        """
-        damage_out_item, damage_in_item, heal_out_item, heal_in_item = combat.root_items
-        self.damage_out_model.set_data(damage_out_item)
-        self.damage_in_model.set_data(damage_in_item)
-        self.heal_out_model.set_data(heal_out_item)
-        self.heal_in_model.set_data(heal_in_item)
+    def open_analysis(self, tab: int):
+        """Build interactive data only when the user first visits Analysis."""
+        if tab != 1 or self._analysis is not None or self._displayed_combat is None:
+            return
+        self._analysis = CombatAnalysis(self._displayed_combat)
+        for tab, plot in enumerate(self._graphs.analysis_plots):
+            plot.set_combat(self._analysis, tab)
+        self.populate_analysis()
+
+    def change_metrics(self):
+        if self._analysis is not None:
+            self.populate_analysis(keep_rows=True)
+
+    def change_grouping(self):
+        if self._analysis is not None:
+            self.populate_analysis()
+
+    def change_interval(self, interval: tuple[float, float] | None):
+        if self._analysis is not None:
+            self._analysis.select_interval(interval)
+            self.populate_analysis(keep_rows=True)
+
+    def populate_analysis(self, keep_rows: bool = False):
+        grouping = self._widgets.analysis_grouping
+        self._tables.grouping = grouping.currentText()
+        self._tables.interval = self._analysis.interval
+        coverage = []
+        for tab, plot in enumerate(self._graphs.analysis_plots):
+            root = self._analysis.tree(
+                Grouping(grouping.currentData()), incoming=bool(tab % 2), heal=tab >= 2,
+                metrics=self._widgets.analysis_range.metrics_button.isChecked())
+            coverage.append(any(category.has_children for category in root._children))
+            self._tables.refresh_analysis(tab, root, keep_rows)
+            table = self._tables.get_analysis_table(tab)
+            plot.set_view(table.model(), self._analysis.interval, keep_rows)
+        self._widgets.analysis_range.set_coverage(tuple(coverage))
+        self._widgets.inspect_button.setEnabled(coverage[0])
+        self._tables.update_shown_damage_columns()
+        self._tables.update_shown_heal_columns()
 
     def show_parser_error(self, error: BaseException):
         """
@@ -249,7 +304,7 @@ class ParserBridge(QObject):
         """
         if combat is None:
             combat = self._parser.combats[index]
-            self.current_combat_id = combat.id
+        self.current_combat_id = combat.id
 
         overview_table = list()
         dps_graph_data = dict()
@@ -260,21 +315,32 @@ class ParserBridge(QObject):
             dps_graph_data[player.handle] = player.DPS_graph_data
             dmg_bar_data[player.handle] = player.DMG_graph_data
             time_data[player.handle] = player.graph_time
-        overview_table.sort(key=lambda x: x[0])
-        if len(overview_table) > 0:
-            table_cell_data = [list(line[2:]) for line in overview_table]
-            table_index = [line[0] + line[1] for line in overview_table]
-            self.overview_table_model.set_data(table_cell_data, TABLE_HEADER, table_index)
+        if overview_table:
             self._graphs.plot_overview_data(overview_table, dps_graph_data, dmg_bar_data, time_data)
         else:
-            self.overview_table_model.clear()
             self._graphs.clear_overview_plots()
         self._widgets.log_duration_value.setText(f'{combat.meta['log_duration']:.1f}s')
         self._widgets.player_duration_value.setText(f'{combat.meta['player_duration']:.1f}s')
-        self.populate_analysis(combat)
-        self._tables.refresh_tables(
-            self.damage_out_model.player_index, self.damage_in_model.player_index,
-            self.heal_out_model.player_index, self.heal_in_model.player_index)
+        self.set_analysis_combat(combat)
+        if not combat.players and any(root.get_child(0).child_count for root in combat.root_items):
+            # A healing-only encounter would otherwise open on an empty DPS screen.
+            self._widgets.switch_overview_tab(3)
+        self.change_overview(self._widgets.overview_tabber.currentIndex())
+
+    def change_overview(self, tab: int):
+        combat = self._displayed_combat
+        include_all = tab == 3
+        if combat is None or include_all == self._showing_all:
+            return
+        self._showing_all = include_all
+        if include_all:
+            players = combat.overview_rows(include_all=True)
+            self._graphs.plot_encounter_hps(players, combat.analysis_duration)
+        else:
+            players = list(combat.players.values())
+        players.sort(key=lambda p: p.name)
+        self.overview_table_model.set_players(players, include_all)
+        self._tables.refresh_overview(include_all)
 
     def save_combat(self, combat_info: tuple[int, str, str, str, str] | None):
         """
@@ -469,11 +535,26 @@ class ParserBridge(QObject):
         """
         Callback to copy the combat summary of the active combat to the user's clipboard.
         """
-        if self.current_combat_id < 0:
+        if self._displayed_combat is None:
             return
-        current_combat = self.current_combat
+        current_combat = self._displayed_combat
         duration = current_combat.duration.total_seconds()
         combat_time = f'{int(duration / 60):02}:{duration % 60:02.0f}'
+
+        if self._showing_all:
+            duration = current_combat.analysis_duration
+            players = sorted(current_combat.overview_rows(include_all=True),
+                             key=lambda p: p.encounter_hps, reverse=True)
+            if self._global_settings.copy_format == 'CSV':
+                parts = ['OSCR', 'Encounter HPS', current_combat.map, f'{duration:.1f}s']
+                for player in players:
+                    parts.extend((player.handle, f'{player.encounter_hps:.2f}'))
+                QApplication.clipboard().setText(', '.join(parts))
+            else:
+                parts = [f'{{ OSCR }} {current_combat.map} · Encounter HPS ({duration:.1f} s)']
+                parts.extend(f'{p.handle} {p.encounter_hps:,.2f}' for p in players)
+                QApplication.clipboard().setText(' | '.join(parts))
+            return
 
         if self._global_settings.copy_format == 'Compact':
             parts = ['OSCR (DPS)', current_combat.map]
@@ -502,7 +583,7 @@ class ParserBridge(QObject):
                     + format_damage_number(player.total_damage))
             QApplication.clipboard().setText(summary + ' | '.join(parts))
         elif self._global_settings.copy_format == 'CSV':
-            difficulty = self.current_combat.difficulty
+            difficulty = current_combat.difficulty
             if difficulty is None:
                 difficulty = 'Unknown'
             parts = ['OSCR', 'DPS', current_combat.map, difficulty, combat_time]

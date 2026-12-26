@@ -8,7 +8,7 @@ from OSCRUI import OSCRUI
 
 class Launcher():
 
-    __version__ = '11.1.2+general.1'
+    __version__ = '11.1.2+general.3'
 
     @staticmethod
     def base_path() -> str:

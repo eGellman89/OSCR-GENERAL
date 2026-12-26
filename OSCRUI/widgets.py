@@ -1,15 +1,21 @@
-from math import sqrt, frexp
+from collections import defaultdict
+from math import ceil, frexp, log10, sqrt
 from typing import Iterable
 
 import numpy as np
-from pyqtgraph import AxisItem, BarGraphItem, PlotWidget, setConfigOptions as pyqtgraph__configure
-from PySide6.QtCore import QRect, QSize, Qt, Slot
+from pyqtgraph import (
+    AxisItem, BarGraphItem, LinearRegionItem, PlotWidget, mkPen,
+    setConfigOptions as pyqtgraph__configure)
+from PySide6.QtCore import QEvent, QRect, QSize, Qt, Signal, Slot
 from PySide6.QtGui import QFont, QIcon, QMouseEvent, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QPushButton, QSizeGrip, QStyle, QStyledItemDelegate, QVBoxLayout,
     QWidget)
 
-from .datamodels import TreeItem
+from OSCR.analysis import TICKS_PER_SECOND
+
+from .datamodels import TreeItem, tree_label, tree_path
+from .translation import tr
 from .widgetbuilder import ACENTER, AVCENTER, SMAXMAX, SMINMIN, create_frame, create_label
 from .theme import AppTheme
 
@@ -183,14 +189,17 @@ class CustomPlotAxis(AxisItem):
         if self.logMode:
             return self.logTickStrings(values, scale, spacing)
 
+        precision = ceil(-log10(spacing)) if 0 < spacing < 1 else 0
         strings = list()
         for tick in values:
-            if tick >= 1000000:
+            if self._unit == ' s':
+                strings.append(f'{tick:z.{precision}f} s')
+            elif tick >= 1000000:
                 strings.append(f'{tick / 1000000:.2f} M{self._unit}')
-            elif tick >= 1000:
+            elif tick >= 1000 and spacing >= 1000:
                 strings.append(f'{tick / 1000:.0f} k{self._unit}')
             else:
-                strings.append(f'{tick:.0f}{self._unit}')
+                strings.append(f'{tick:z.{precision}f}{self._unit}')
         return strings
 
     def tickSpacing(self, minVal, maxVal, size):
@@ -349,7 +358,7 @@ class LegendPlot(QFrame):
         lower_layout.setSpacing(2 * margin)
         second_row = False
         for num, (color, name) in enumerate(colors_and_names, 1):
-            legend_item = self.create_legend_item(color, name)
+            legend_item, _ = self.create_legend_item(color, name)
             if num <= 5:
                 upper_layout.addWidget(legend_item)
             else:
@@ -363,7 +372,7 @@ class LegendPlot(QFrame):
         QWidget().setLayout(self._legend.layout())
         self._legend.setLayout(frame_layout)
 
-    def create_legend_item(self, color: str, name: str) -> QFrame:
+    def create_legend_item(self, color: str, name: str) -> tuple[QFrame, QLabel]:
         """
         Creates a colored patch next to a label inside a frame
 
@@ -371,7 +380,7 @@ class LegendPlot(QFrame):
         - :param color: patch color
         - :param name: text of the label
 
-        :return: frame containing the legend item
+        :return: legend entry and its text label
         """
         frame = create_frame(self._theme, style='plot_legend')
         layout = QHBoxLayout()
@@ -387,93 +396,218 @@ class LegendPlot(QFrame):
                 self._theme, name, 'label', {'font': self._theme['plot_legend']['font']})
         layout.addWidget(label)
         frame.setLayout(layout)
-        return frame
+        return frame, label
 
 
 class AnalysisPlot(LegendPlot):
-    """
-    PlotWidget for plotting the analysis plot.
-    """
+    """Full encounter timeline with row comparisons and a shared draggable range."""
+
+    range_preview = Signal(float, float)
+    range_selected = Signal(float, float)
+    reset_requested = Signal()
+
     def __init__(self, theme: AppTheme, colors: tuple[str]):
-        """
-        Parameters:
-        - :param theme: reference to AppTheme for styling
-        - :param colors: tuple with at least 5 different colors that are used to paint the bars
-        """
         super().__init__(theme, x_unit='s')
-        self._theme: AppTheme = theme
-        self._bar_queue: list[BarGraphItem] = list()
-        self._legend_queue: list[QFrame] = list()
-        self._bar_item_queue: list[TreeItem] = list()
-        self._bar_position: int = 0
-        self._colors: tuple[str] = colors
-        self._frozen: bool = True
-        self._legend_layout: QHBoxLayout = QHBoxLayout()
-        margin = self._theme['defaults']['margin']
+        self._colors = colors
+        self._frozen = False
+        self._bar_item_queue: list[TreeItem] = []
+        self._bars: list[BarGraphItem] = []
+        self._duration = 0.0
+        self._interval = None
+        self._drag_start = None
+        self._context = None
+        self._context_name = ''
+        self._region = LinearRegionItem(
+            movable=False, brush=(200, 41, 52, 50), pen=mkPen('#ee6770', width=1.5))
+        self._region.setZValue(10)
+        self._region.hide()
+        self._plot.addItem(self._region, ignoreBounds=True)
+        self._plot.viewport().installEventFilter(self)
+        self._plot.viewport().setCursor(Qt.CursorShape.CrossCursor)
+        self._plot.setToolTip(tr('Drag across the timeline to select a range. Double-click to reset.'))
+        self._legend_layout = QHBoxLayout(self._legend)
         self._legend_layout.setContentsMargins(0, 0, 0, 0)
-        self._legend_layout.setSpacing(margin)
-        self._legend.setLayout(self._legend_layout)
-        self._plot.show()
+        self._legend_layout.setSpacing(theme['defaults']['margin'])
+        self._series_labels: list[tuple[QLabel, str]] = []
+
+    def set_combat(self, analysis=None, tab: int = 0):
+        self._duration = analysis.duration if analysis else 0
+        self._drag_start = None
+        self._interval = None
+        self._region.hide()
+        self._context = None
+        if analysis is not None:
+            root = analysis.combat.root_items[tab]
+            category = root.get_child(0) if root.get_child(0).child_count else root.get_child(1)
+            if category.child_count:
+                self._context = analysis.context_graphs[tab]
+                self._resolution = analysis.combat.graph_resolution
+                self._context_name = tr('All players') if category is root.get_child(0) else tr('All NPCs')
+            self.set_x_range(0, max(self._duration, 0.1), padding=0.01)
+            self.show_plot()
+        else:
+            self._plot.hide()
+        self.clear()
+
+    def set_view(self, model, interval, keep_rows: bool):
+        self._interval = interval
+        self._show_region(interval)
+        rows = []
+        if keep_rows:
+            for old in self._bar_item_queue:
+                index = model.find_path(tree_path(old))
+                if index.isValid():
+                    rows.append(index.internalPointer())
+        self._bar_item_queue = rows
+        self._draw()
+
+    def _show_region(self, interval):
+        if interval:
+            self._region.setRegion(interval)
+        self._region.setVisible(interval is not None)
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if (kind not in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove,
+                         QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick)
+                or self._duration <= 0):
+            return super().eventFilter(watched, event)
+        if kind == QEvent.Type.MouseMove:
+            if self._drag_start is None:
+                return False
+        elif event.button() != Qt.MouseButton.LeftButton:
+            return False
+        view = self._plot.getViewBox()
+        scene = self._plot.mapToScene(event.position().toPoint())
+        elapsed = round(max(0, min(self._duration, view.mapSceneToView(scene).x())), 1)
+        if kind == QEvent.Type.MouseButtonDblClick:
+            self._drag_start = None
+            self.reset_requested.emit()
+        elif kind == QEvent.Type.MouseButtonPress:
+            if not view.sceneBoundingRect().contains(scene):
+                return False
+            self._drag_start = elapsed
+        elif self._drag_start is not None:
+            start, end = sorted((self._drag_start, elapsed))
+            if kind == QEvent.Type.MouseMove:
+                self._show_region((start, end))
+                self.range_preview.emit(start, end)
+            else:
+                self._drag_start = None
+                self.range_selected.emit(start, end)
+                self._show_region(self._interval)
+        else:
+            return False
+        return True
+
+    def _bins(self):
+        """Split bars at exact selection boundaries and include the very last tick."""
+        ticks = max(1, round(self._duration * TICKS_PER_SECOND))
+        step = max(1, round(self._resolution * TICKS_PER_SECOND), ceil(ticks / 400))
+        edges = set(range(0, ticks, step))
+        edges.add(ticks)
+        if self._interval:
+            edges.update(round(t * TICKS_PER_SECOND) for t in self._interval)
+        edges = np.array(sorted(edges))
+        widths = np.diff(edges) / TICKS_PER_SECOND
+        starts = edges[:-1]
+        return starts, starts / TICKS_PER_SECOND + widths / 2, widths
+
+    def _draw(self):
+        for bar in self._bars:
+            self._plot.removeItem(bar)
+        self._bars.clear()
+        self._series_labels.clear()
+        while self._legend_layout.count():
+            widget = self._legend_layout.takeAt(0).widget()
+            widget.hide()
+            widget.deleteLater()
+        count = len(self._bar_item_queue)
+        if self._context is None and not count:
+            self._plot.setYRange(0, 1, padding=0)
+            if self._duration:
+                self._legend_layout.addWidget(create_label(self._theme, tr('No events in this tab')))
+            return
+        starts, times, widths = self._bins()
+        maximum = 0
+        if self._context is not None:
+            color = '#404040' if count else '#9caebb'
+            totals = np.add.reduceat(self._context, starts)
+            bar = BarGraphItem(x=times, width=0.88 * widths, height=totals, brush=color, pen=None)
+            self._bars.append(bar)
+            maximum = totals.max()
+            title = self._context_name
+            if not count:
+                hint = tr('Drag to select a range') if self._duration else tr('Single timestamp')
+                title += f'  ·  {tr("Full fight")}  ·  {hint}'
+            context, _ = self.create_legend_item(color, title)
+            context.setToolTip(tr('Full-fight totals in the background'))
+            self._legend_layout.addWidget(context)
+        for i, item in enumerate(self._bar_item_queue):
+            width = 0.82 * widths / count
+            offset = width * (i - (count - 1) / 2)
+            values = np.add.reduceat(item.graph_data, starts)
+            bar = BarGraphItem(
+                x=times + offset, width=width, height=values, brush=self._colors[i],
+                pen=None)
+            self._bars.append(bar)
+            maximum = max(maximum, values.max())
+            text = tree_label(item)
+            legend, label = self.create_legend_item(self._colors[i], '')
+            legend.setToolTip(text)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            self._series_labels.append((label, text))
+            self._legend_layout.addWidget(legend)
+        self._fit_legend()
+        for bar in self._bars:
+            self._plot.addItem(bar)
+        self._plot.setYRange(0, max(1, maximum * 1.06), padding=0)
+
+    def _fit_legend(self):
+        """Keep the distinguishing parts of paths when space is tight."""
+        if not self._series_labels:
+            return
+        available = self.width() - round(self._theme.scale * 150)
+        width = max(45, available // len(self._series_labels) - round(self._theme.scale * 34))
+        metrics = self._series_labels[0][0].fontMetrics()
+
+        def fit(text):
+            return metrics.elidedText(text, Qt.TextElideMode.ElideMiddle, width)
+
+        groups = defaultdict(list)
+        for label, text in self._series_labels:
+            groups[fit(text)].append((label, text.split(' › ')))
+        for caption, entries in groups.items():
+            if len(entries) == 1:
+                entries[0][0].setText(caption)
+                continue
+            # Identical truncations can hide the only difference between two
+            # abilities from the same owner hitting the same target.
+            for edge in (0, -1):
+                while (all(len(path) > 1 for _, path in entries)
+                       and len({path[edge] for _, path in entries}) == 1):
+                    for _, path in entries:
+                        path.pop(edge)
+            for label, path in entries:
+                label.setText(fit(' › '.join(path)))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_legend()
 
     def add_bar(self, item: TreeItem):
-        """
-        Adds plot item to plot widget and removes plot item if there are more than 5 currently
-        displayed.
-
-        Parameters:
-        - :param item: object with property ".graph_data", containing the height of the bars
-
-        :return: returns the color that the graph was created with for the legend
-        """
-        if self._frozen or item in self._bar_item_queue:
+        if self._frozen or not item.graph_data.size or item in self._bar_item_queue:
             return
-        data = item.graph_data
-        time_reference = np.arange(len(data))
-        group_width = 0.9
-        bar_width = group_width / 5
-        bar_offset = - (group_width / 2) + 0.5 * bar_width + self._bar_position * bar_width
-        time_data = np.subtract(time_reference, bar_offset)
-        brush_color = self._colors[self._bar_position]
-        bars = BarGraphItem(x=time_data, width=bar_width, height=data, brush=brush_color, pen=None)
-        annotation = item.get_data(0)
-        if isinstance(annotation, tuple):
-            annotation = annotation[0] + annotation[1]
-        legend_item = self.create_legend_item(brush_color, annotation)
-        if len(self._bar_queue) >= 5:
-            self._plot.removeItem(self._bar_queue.pop(0))
-            self._bar_item_queue.pop(0)
-            legend_item_to_remove = self._legend_queue.pop(0)
-            self._legend_layout.removeWidget(legend_item_to_remove)
-            legend_item_to_remove.setParent(None)
-        self._bar_queue.append(bars)
         self._bar_item_queue.append(item)
-        self._plot.addItem(bars)
-        self._legend_queue.append(legend_item)
-        self._legend_layout.addWidget(legend_item)
-        self._bar_position += 1
-        if self._bar_position >= 5:
-            self._bar_position = 0
-        return brush_color
+        self._bar_item_queue = self._bar_item_queue[-5:]
+        self._draw()
 
     def clear(self):
-        """
-        Removes all bars from the plot
-        """
-        for bar in self._bar_queue:
-            self._plot.removeItem(bar)
-        self._bar_queue = list()
-        for legend_item in self._legend_queue:
-            self._legend_layout.removeWidget(legend_item)
-            legend_item.setParent(None)
-        self._legend_queue = list()
-        self._bar_item_queue = list()
-        self._bar_position = 0
+        self._bar_item_queue.clear()
+        self._draw()
 
     def toggle_freeze(self, state):
-        """
-        Freezes when unfrozen, unfreezes when frozen
-        """
-        self._frozen = not self._frozen
+        self._frozen = state
 
 
 class SizeGrip(QSizeGrip):

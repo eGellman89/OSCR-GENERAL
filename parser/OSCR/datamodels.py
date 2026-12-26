@@ -1,4 +1,5 @@
 from collections import namedtuple
+from functools import cached_property
 
 from numpy import float64, zeros as numpy__zeros
 from numpy.typing import NDArray
@@ -116,7 +117,7 @@ class OverviewTableRow:
         'total_hull_damage_taken', 'total_shield_damage_taken', 'total_attacks', 'hull_attacks',
         'attacks_in_num', 'heal_crit_num', 'heal_num', 'crit_num', 'misses', 'base_damage',
         'DMG_graph_data', 'DPS_graph_data', 'graph_time', 'damage_buffer', 'combat_interval',
-        'events', 'build')
+        'events', 'build', 'encounter_hps', 'heals_received')
 
     def __init__(self, name: str, handle: str):
         self.name: str = name
@@ -154,6 +155,10 @@ class OverviewTableRow:
         self.combat_interval: tuple[float] = None
         self.events: list[str] = list()
         self.build: str = 'Unknown'
+        # Extra metrics for the local All Players view. The standard row and
+        # serialized league data keep their original fields.
+        self.encounter_hps = 0.0
+        self.heals_received = 0.0
 
     def __repr__(self) -> str:
         return f'<{self.__class__.__name__}: {self.name}{self.handle}>'
@@ -298,6 +303,10 @@ class TreeItem():
     Item that contains data and children optionally.
     """
 
+    # Categories and unpopulated branches have no series of their own.
+    graph_data: NDArray = numpy__zeros(0, float64)
+    graph_data.flags.writeable = False
+
     def __init__(self, data: AnalysisTableRow | tuple, parent, parse_duration: int = 0):
         """
         Parameters:
@@ -306,9 +315,27 @@ class TreeItem():
         - :param parse_duration: seconds between the first and last line of the combat, rounded up
         """
         self.data: AnalysisTableRow | tuple = data
-        self.graph_data: NDArray = numpy__zeros(parse_duration, float64)
+        if parse_duration:
+            self.graph_data = numpy__zeros(parse_duration, float64)
         self.parent: TreeItem = parent
-        self._children: list[TreeItem] = list()
+
+    @cached_property
+    def _children(self) -> list['TreeItem']:
+        return []
+
+    @property
+    def has_children(self):
+        return bool(self._children)
+
+    def sort_value(self, column):
+        value = self.get_data(column)
+        return (value is not None, value)
+
+    def sort_children(self, column: int, descending: bool):
+        """Sort materialized descendants. Interactive rows may defer expansion."""
+        self._children.sort(key=lambda item: item.sort_value(column), reverse=descending)
+        for child in self._children:
+            child.sort_children(column, descending)
 
     def __repr__(self):
         return f'<{self.__class__.__name__}: data={self.data}>'

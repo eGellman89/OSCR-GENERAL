@@ -6,7 +6,10 @@ from PySide6.QtCore import (
         QSortFilterProxyModel, QStringListModel, Qt)
 from PySide6.QtGui import QColor, QFont
 
-from OSCR import TreeItem
+from OSCR import TABLE_HEADER, TREE_HEADER, TreeItem
+from OSCR.insights import INCOMING_METRICS, METRICS
+from .textedit import format_damage_tree_data
+from .translation import tr
 
 ARIGHT = Qt.AlignmentFlag.AlignRight
 ALEFT = Qt.AlignmentFlag.AlignLeft
@@ -95,24 +98,47 @@ class OverviewTableModel(TableModel):
     """
     Model for overview table
     """
-    MAGNITUDE_COLUMNS = {0, 3, 8, 11, 14, 15, 16}
-    SHARE_COLUMNS = {2, 4, 5, 6, 7, 9, 12, 13}
-    WHOLE_NUMBER_COLUMNS = {10, 17, 18, 19, 20, 21, 22, 23}
+    MAGNITUDES = {TABLE_HEADER[i] for i in (0, 3, 8, 11, 14, 15, 16)} | {
+        'Encounter HPS', 'Heals Received'}
+    SHARES = {TABLE_HEADER[i] for i in (2, 4, 5, 6, 7, 9, 12, 13)}
+
+    def set_players(self, players, include_all: bool):
+        header = TABLE_HEADER
+        data = []
+        if include_all:
+            header = ('Encounter HPS', 'Total Heals', 'Heal Share', 'Heals Received',
+                      *TABLE_HEADER[:11], *TABLE_HEADER[13:])
+        for player in players:
+            row = list(player)[2:]
+            if include_all:
+                row = [player.encounter_hps, player.total_heals, player.heal_share,
+                       player.heals_received, *row[:11], *row[13:]]
+            data.append(row)
+        self.set_data(data, header, [p.name + p.handle for p in players])
+
+    def headerData(self, section: int, orientation: Qt.Orientation, role: int):
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.ToolTipRole:
+            if self._header[section] in ('Combat Time', 'Combat Time Share'):
+                return tr(
+                    'Combat Time runs from the first to the last qualifying outgoing attack, '
+                    'including gaps. Share compares this span with the team’s first and last '
+                    'attacks. Two attacks can span 100% of a fight.')
+            if self._header[section] == 'Encounter HPS':
+                return tr('Total healing divided by log duration, including downtime.')
+        return super().headerData(section, orientation, role)
 
     def data(self, index: QModelIndex, role: int):
         if role == Qt.ItemDataRole.DisplayRole:
             current_col = index.column()
             cell = self._data[index.row()][current_col]
-            column = index.column()
-            if column == 1:
+            column = self._header[current_col]
+            if column == 'Combat Time':
                 return f'{cell:.1f}s'
-            elif column in self.MAGNITUDE_COLUMNS:
+            elif column in self.MAGNITUDES:
                 return f'{cell:,.2f}'
-            elif column in self.SHARE_COLUMNS:
+            elif column in self.SHARES:
                 return f'{cell * 100:,.2f}%'
-            elif column in self.WHOLE_NUMBER_COLUMNS:
-                return str(cell)
-            return cell
+            return str(cell)
 
         if role == Qt.ItemDataRole.FontRole:
             return self._cell_font
@@ -299,6 +325,22 @@ class SortingProxy(QSortFilterProxyModel):
         return True
 
 
+def tree_path(item: TreeItem) -> tuple:
+    """Identify a row across range changes, independent of its sort position."""
+    path = []
+    while item.parent is not None:
+        path.append(item.get_data(0))
+        item = item.parent
+    return tuple(reversed(path))
+
+
+def tree_label(item: TreeItem) -> str:
+    """Use the visible path, excluding the Player or NPC category, for copied rows."""
+    path = tree_path(item)
+    return ' › '.join(''.join(label[:2]) if isinstance(label, tuple) else label
+                      for label in (path[1:] or path))
+
+
 class TreeModel(QAbstractItemModel):
     """
     Data model for the analysis table
@@ -330,16 +372,26 @@ class TreeModel(QAbstractItemModel):
         self._name_font = name_font
         self._cell_font = cell_font
 
-    def set_data(self, new_root_item: TreeItem):
+    def set_data(self, new_root_item: TreeItem | None):
         """
         Replaces the data in the table with the new data sourced from the `new_root_item`
         """
         self.beginResetModel()
         self._root = new_root_item
-        self._player = new_root_item.get_child(0)
-        self._npc = new_root_item.get_child(1)
-        self.player_index = self.createIndex(0, 0, self._player)
+        self._player = new_root_item.get_child(0) if new_root_item else None
+        self._npc = new_root_item.get_child(1) if new_root_item else None
+        self.player_index = self.createIndex(0, 0, self._player) if self._player else QModelIndex()
         self.endResetModel()
+
+    def find_path(self, path: tuple) -> QModelIndex:
+        parent = self._root
+        if not parent:
+            return QModelIndex()
+        for name in path:
+            parent = next((c for c in parent._children if c.get_data(0) == name), None)
+            if parent is None:
+                return QModelIndex()
+        return self.createIndex(parent.row, 0, parent)
 
     def sort(self, column: int, order: Qt.SortOrder):
         if self._root is None:
@@ -349,15 +401,19 @@ class TreeModel(QAbstractItemModel):
         else:
             descending = False
         self.layoutAboutToBeChanged.emit()
-        self.recursive_sort(self._root._children[0], column, descending)
-        self.recursive_sort(self._root._children[1], column, descending)
+        old = self.persistentIndexList()
+        self._player.sort_children(column, descending)
+        self._npc.sort_children(column, descending)
+        self.changePersistentIndexList(old, [
+            self.createIndex(index.internalPointer().row, index.column(), index.internalPointer())
+            for index in old])
         self.layoutChanged.emit()
 
-    def recursive_sort(self, item: TreeItem, column: int, desc):
-        if item.child_count > 0:
-            for child in item._children:
-                self.recursive_sort(child, column, desc)
-            item._children.sort(key=lambda row: row.get_data(column), reverse=desc)
+    def hasChildren(self, parent: QModelIndex = QModelIndex()) -> bool:
+        # Qt asks this for every visible row, including collapsed branches.
+        if parent.isValid():
+            return parent.column() == 0 and parent.internalPointer().has_children
+        return self._root is not None and self._root.has_children
 
     def index(self, row: int, column: int, parent: QModelIndex) -> QModelIndex:
         if self.hasIndex(row, column, parent):
@@ -375,12 +431,14 @@ class TreeModel(QAbstractItemModel):
             return QModelIndex()
         current_item: TreeItem = index.internalPointer()
         parent = current_item.parent
-        if parent is None:
+        if parent is None or parent is self._root:
             return QModelIndex()
         return self.createIndex(parent.row, 0, parent)
 
     def rowCount(self, parent_index: QModelIndex) -> int:
         if parent_index.isValid():
+            if parent_index.column() != 0:
+                return 0
             return parent_index.internalPointer().child_count
         elif self._root is not None:
             return self._root.child_count
@@ -398,6 +456,15 @@ class TreeModel(QAbstractItemModel):
             return super().flags(index)
         return Qt.ItemFlag.NoItemFlags
 
+    def row_tooltip(self, index: QModelIndex):
+        item = index.internalPointer()
+        label = item.get_data(0)
+        if isinstance(label, tuple):
+            path = tree_label(item)
+            if len(label) > 2 and label[2] not in ('', '*'):
+                return f'{path}\n{label[2]}'
+            return path
+
     def headerData(self, section: int, orientation: Qt.Orientation, role: Qt.ItemDataRole) -> str:
         if role == Qt.ItemDataRole.DisplayRole:
             return self.header_data[section]
@@ -412,26 +479,25 @@ class DamageTreeModel(TreeModel):
     """
     Tree Model subclass for the damage tables
     """
+    def __init__(self, incoming=False):
+        super().__init__()
+        self.metrics = INCOMING_METRICS if incoming else METRICS
+
+    def headerData(self, section, orientation, role):
+        if (orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.ToolTipRole
+                and len(TREE_HEADER) <= section < len(self.header_data)):
+            return tr(self.metrics[section - len(TREE_HEADER)][1])
+        return super().headerData(section, orientation, role)
+
     def data(self, index: QModelIndex, role: int) -> str:
         if not index.isValid():
             return ''
         column = index.column()
+        if role == Qt.ItemDataRole.ToolTipRole and column == 0:
+            return self.row_tooltip(index)
         if role == Qt.ItemDataRole.DisplayRole:
             data = index.internalPointer().get_data(column)
-            if data == '':
-                return ''
-            if column == 0:
-                if isinstance(data, tuple):
-                    return data[0] + data[1]
-                return data
-            elif column in (3, 5, 6, 7):
-                return f'{data * 100:,.2f}%'
-            elif column in (1, 2, 4, 13, 14, 15, 16, 17, 18):
-                return f'{data:,.2f}'
-            elif column in (8, 9, 10, 11, 12, 20, 21):
-                return f'{data:,.0f}'
-            elif column == 19:
-                return f'{data}s'
+            return format_damage_tree_data(data, column)
         elif role == Qt.ItemDataRole.FontRole:
             if column == 0:
                 return self._name_font
@@ -454,6 +520,8 @@ class HealTreeModel(TreeModel):
         if not index.isValid():
             return ''
         column = index.column()
+        if role == Qt.ItemDataRole.ToolTipRole and column == 0:
+            return self.row_tooltip(index)
         if role == Qt.ItemDataRole.DisplayRole:
             data = index.internalPointer().get_data(column)
             if data == '':
@@ -540,6 +608,8 @@ class CombatModel(QStringListModel):
         self.endResetModel()
 
     def data(self, index, role):
+        if index.isValid() and role == Qt.ItemDataRole.ToolTipRole:
+            return self._data[index.row()][1]
         if role == Qt.ItemDataRole.DisplayRole:
             return self._data[index.row()]
         return super().data(index, role)

@@ -94,7 +94,7 @@ class OSCRLeftSidebar():
         if path is not None:
             self.log_path_widget.setText(str(path))
             if self._settings.auto_scan:
-                self._parser.analyze_log_file(str(path))
+                self._parser.analyze_log_file(path)
 
     def setup_left_sidebar_log(self, parent_frame: QFrame):
         """
@@ -169,7 +169,7 @@ class OSCRLeftSidebar():
         combat_button_row.setContentsMargins(0, 0, 0, 0)
         combat_button_row.setSpacing(self._theme['defaults']['csp'])
         combat_button_row.setColumnStretch(3, 1)
-        export_button = create_icon_button(self._theme, 'export-parse', tr('Export Combat'))
+        export_button = create_icon_button(self._theme, 'export-parse', tr('Save Combat to Local Log File'))
         combat_button_row.addWidget(export_button, 0, 0)
         more_combats_button = create_icon_button(
             self._theme, 'parser-down', tr('Parse Older Combats'))

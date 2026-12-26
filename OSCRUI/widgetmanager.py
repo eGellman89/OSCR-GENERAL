@@ -2,6 +2,7 @@ from PySide6.QtWidgets import (
     QComboBox, QFrame, QLabel, QLineEdit, QListView, QListWidget, QPushButton, QSplitter,
     QTableView, QTabWidget)
 
+from .analysiscontrols import AnalysisRange
 from .widgets import FlipButton
 from .config import OSCRSettings
 
@@ -32,6 +33,9 @@ class WidgetManager():
 
         self.analysis_splitter: QSplitter
         self.analysis_menu_buttons: list[QPushButton] = list()
+        self.analysis_grouping: QComboBox
+        self.analysis_range: AnalysisRange
+        self.inspect_button: QPushButton
         self.analysis_copy_combobox: QComboBox
         self.analysis_graph_tabber: QTabWidget
         self.analysis_tree_tabber: QTabWidget

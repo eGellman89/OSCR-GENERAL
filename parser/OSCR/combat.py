@@ -2,6 +2,7 @@
 
 from collections import deque
 from datetime import datetime
+from itertools import islice
 
 from numpy import linspace as numpy__linspace, percentile as numpy__percentile
 from numpy.typing import NDArray
@@ -78,6 +79,9 @@ class Combat:
         - :param log_file: path to the log file this combat was parsed from
         """
         self.log_data: deque[LogLine] = deque()
+        self.analyzed_line_count: int | None = None
+        self.analysis_start: datetime | None = None
+        self.analysis_end: datetime | None = None
         self.id: int = id
         self.map = None
         self.difficulty = None
@@ -99,6 +103,16 @@ class Combat:
         self.damage_in: TreeModel = None
         self.heals_out: TreeModel = None
         self.heals_in: TreeModel = None
+
+    @property
+    def analyzed_events(self):
+        """Iterate through the last event counted by the parser, including it."""
+        return islice(self.log_data, self.analyzed_line_count)
+
+    @property
+    def analysis_duration(self) -> float:
+        """Elapsed seconds covering every counted event, even in a reordered log."""
+        return (self.analysis_end - self.analysis_start).total_seconds()
 
     @property
     def root_items(self):
@@ -149,92 +163,88 @@ class Combat:
         player.DPS_graph_data = dmg_graph.cumsum() / combat_time_array
 
     def create_overview(self, overview_graph_intervals: dict[str, tuple[int, int]]):
-        """
-        Creates overview table from analysis data and overview graphs from self.overiew_graphs and
-        creates players with that data in self.players
-
-        Parameters:
-        - :overview_graph_intervals: maps player handles to their active combat start and end times
-        measured in graph points (1 / graph_resolution points per second of the log)
-        """
-        combat_duration = self.meta['player_duration']
-        if combat_duration == 0:
-            return
-        total_damage_out = 0
-        total_attacks_in = 0
-        total_damage_in = 0
-        total_heals = 0
-        # build_detection_abilities = tuple(Detection.BUILD_DETECTION_ABILITIES.keys())
-
-        for player_item in self.damage_out._player._children:
-            dmg_out_data = player_item.data
-            player_combat_duration = dmg_out_data[19]
-            if player_combat_duration <= 0:
-                continue
-            player_name_handle_id = dmg_out_data[0]
-            player = OverviewTableRow(player_name_handle_id[0], player_name_handle_id[1])
-            player.DPS = dmg_out_data[1]
-            player.combat_time = player_combat_duration
-            player.combat_time_share = player_combat_duration / combat_duration
-            player.total_damage = dmg_out_data[2]
-            total_damage_out += dmg_out_data[2]
-            player.debuff = dmg_out_data[3]
-            player.max_one_hit = dmg_out_data[4]
-            player.crit_chance = dmg_out_data[5]
-            player.total_attacks = dmg_out_data[9]
-            player.hull_attacks = dmg_out_data[20]
-            player.crit_num = dmg_out_data[11]
-            player.misses = dmg_out_data[10]
-            dmg_in_data = self.get_player_item(self.damage_in, player_name_handle_id)
-            if dmg_in_data is not None:
-                dmg_in_data = dmg_in_data.data
-                player.deaths = dmg_in_data[8]
-                player.total_damage_taken = dmg_in_data[2]
-                total_damage_in += dmg_in_data[2]
-                player.total_hull_damage_taken = dmg_in_data[15]
-                player.total_shield_damage_taken = dmg_in_data[13]
-                player.attacks_in_num = dmg_in_data[9]
-                total_attacks_in += dmg_in_data[9]
-            heal_out_data = self.get_player_item(self.heals_out, player_name_handle_id)
-            if heal_out_data is not None:
-                heal_out_data = heal_out_data.data
-                player.total_heals = heal_out_data[2]
-                total_heals += heal_out_data[2]
-                player.heal_crit_chance = heal_out_data[8]
-                player.heal_crit_num = heal_out_data[10]
-                player.heal_num = heal_out_data[9]
+        """Populate the standard DPS roster used for summaries and league results."""
+        for player in self.overview_rows():
             if player.handle in overview_graph_intervals:
                 self.create_overview_graphs(player, overview_graph_intervals[player.handle])
-            # +++ Currently not used +++
-            # build = 'Unknown'
-            # for ability_item in player_item._children:
-            #     ability_name = ability_item.data[0]
-            #     for detection_ability in build_detection_abilities:
-            #         if detection_ability in ability_name:
-            #             build = Detection.BUILD_DETECTION_ABILITIES[detection_ability]
-            #             break
-            #     if build != 'Unknown':
-            #         break
-            # player.build = build
-            self.players[player_name_handle_id[0] + player_name_handle_id[1]] = player
+            self.players[player.name + player.handle] = player
 
-        for player in self.players.values():
-            try:
+    def overview_rows(self, include_all: bool = False) -> list[OverviewTableRow]:
+        """Calculate independent rows and shares for the requested roster.
+
+        Standard results require a positive outgoing attack span. The optional
+        local view also covers healers, recipients and single-timestamp actors.
+        """
+        combat_duration = self.meta['player_duration']
+        if combat_duration == 0 and not include_all:
+            return []
+        actors = {}
+        roots = self.root_items if include_all else (self.damage_out._root,)
+        for root in roots:
+            for item in root.get_child(0)._children:
+                name, handle, actor_id = item.data[0]
+                actors.setdefault(actor_id, (name, handle))
+        players = []
+        duration = self.analysis_duration if include_all else self.meta['log_duration']
+        for actor_id, (name, handle) in actors.items():
+            damage = self.damage_out.actor_index.get((actor_id,))
+            if not include_all and damage.data[19] <= 0:
+                continue
+            player = OverviewTableRow(name, handle)
+            if damage is not None:
+                data = damage.data
+                player.DPS = data[1]
+                player.combat_time = data[19]
+                if combat_duration:
+                    player.combat_time_share = player.combat_time / combat_duration
+                player.total_damage = data[2]
+                player.debuff = data[3]
+                player.max_one_hit = data[4]
+                player.crit_chance = data[5]
+                player.total_attacks = data[9]
+                player.hull_attacks = data[20]
+                player.crit_num = data[11]
+                player.misses = data[10]
+            if include_all:
+                incoming = self.damage_in.actor_index.get((actor_id,))
+                healing = self.heals_out.actor_index.get((actor_id,))
+            else:
+                # Preserve the upstream name + handle + ID match for the DPS roster.
+                incoming = self.get_player_item(self.damage_in, damage.data[0])
+                healing = self.get_player_item(self.heals_out, damage.data[0])
+            if incoming is not None:
+                data = incoming.data
+                player.deaths = data[8]
+                player.total_damage_taken = data[2]
+                player.total_hull_damage_taken = data[15]
+                player.total_shield_damage_taken = data[13]
+                player.attacks_in_num = data[9]
+            if healing is not None:
+                data = healing.data
+                player.total_heals = data[2]
+                player.heal_crit_chance = data[8]
+                player.heal_crit_num = data[10]
+                player.heal_num = data[9]
+                if duration:
+                    player.encounter_hps = player.total_heals / duration
+            if received := self.heals_in.actor_index.get((actor_id,)):
+                player.heals_received = received.data[2]
+            players.append(player)
+
+        total_heals = sum(p.total_heals for p in players)
+        total_attacks_in = sum(p.attacks_in_num for p in players)
+        total_damage_in = sum(p.total_damage_taken for p in players)
+        total_damage_out = sum(p.total_damage for p in players)
+        for player in players:
+            if total_heals:
                 player.heal_share = player.total_heals / total_heals
-            except ZeroDivisionError:
-                player.heal_share = 0.0
-            try:
+            if total_attacks_in:
                 player.attacks_in_share = player.attacks_in_num / total_attacks_in
-            except ZeroDivisionError:
-                player.attacks_in_share = 0.0
-            try:
+            if total_damage_in:
                 player.taken_damage_share = player.total_damage_taken / total_damage_in
-            except ZeroDivisionError:
-                player.taken_damage_share = 0.0
-            try:
+            if total_damage_out:
                 player.damage_share = player.total_damage / total_damage_out
-            except ZeroDivisionError:
-                player.damage_share = 0.0
+        return players
 
     def map_is_hive_space(self):
         """
